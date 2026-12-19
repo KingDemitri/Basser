@@ -1,0 +1,128 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev \
+            libfreetype-dev libfontconfig1-dev libasound2-dev libgl1-mesa-dev xvfb openbox
+      - name: Engine checks (strict warnings)
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Wshadow -Wfloat-equal -Wswitch-enum -Werror -o check tools/check.cpp && ./check
+          g++ -std=c++17 -O2 -Wall -Wextra -Wshadow -Wfloat-equal -Wswitch-enum -Werror -o render tools/render.cpp
+      - name: Configure
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASSER_BUILD_TESTS=ON
+      - name: Build tests and VST3
+        run: cmake --build build --target BasserTests Basser_VST3 -j4
+      - name: Run headless tests
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" bash -c "openbox & sleep 1; build/BasserTests_artefacts/Release/BasserTests"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Basser-Linux-VST3
+          path: build/Basser_artefacts/Release/VST3/Basser.vst3
+
+  linux-pluginval:
+    needs: linux-test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [1, 42, 9001]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Basser-Linux-VST3
+          path: Basser.vst3
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb openbox libfreetype6 libfontconfig1
+      - name: "pluginval (seed ${{ matrix.seed }})"
+        run: |
+          curl -sSL -o pv.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Linux.zip
+          unzip -q pv.zip
+          chmod +x pluginval Basser.vst3/Contents/x86_64-linux/*.so || true
+          xvfb-run -a -s "-screen 0 1280x1024x24" bash -c "openbox & sleep 1; ./pluginval --strictness-level 10 --random-seed ${{ matrix.seed }} --validate-in-process --timeout-ms 600000 Basser.vst3"
+
+  vst3-validator-linux:
+    needs: linux-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Basser-Linux-VST3
+          path: Basser.vst3
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libfreetype6 libfontconfig1
+      - name: Build the Steinberg validator
+        run: |
+          git clone --depth 1 --recursive https://github.com/steinbergmedia/vst3sdk
+          mv vst3sdk/public.sdk/samples/vst-hosting/editorhost/CMakeLists.txt vst3sdk/public.sdk/samples/vst-hosting/editorhost/CMakeLists.txt.off
+          cmake -S vst3sdk -B vst3build -DCMAKE_BUILD_TYPE=Release -DSMTG_ENABLE_VST3_PLUGIN_EXAMPLES=OFF -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=ON -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF
+          cmake --build vst3build --config Release --target validator -j4
+      - name: "Validate (extensive)"
+        run: |
+          chmod +x Basser.vst3/Contents/x86_64-linux/*.so || true
+          xvfb-run -a vst3build/bin/Release/validator -e Basser.vst3 | tee val.log
+          grep -q " 0 tests failed" val.log
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -B build -A x64
+      - name: Build VST3
+        run: cmake --build build --config Release --target Basser_VST3 -- /m
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Basser-Windows-VST3
+          path: build/Basser_artefacts/Release/VST3/Basser.vst3
+      - name: pluginval (seeds 1, 42, 9001)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip -OutFile pv.zip
+          Expand-Archive pv.zip -DestinationPath pv
+          foreach ($seed in 1, 42, 9001) {
+            Write-Host "== seed $seed"
+            $p = Start-Process -FilePath pv\pluginval.exe -NoNewWindow -Wait -PassThru -ArgumentList @(
+              "--strictness-level", "10", "--random-seed", "$seed", "--validate-in-process", "--timeout-ms", "600000",
+              "--output-dir", "pvlogs", "build\Basser_artefacts\Release\VST3\Basser.vst3")
+            if ($p.ExitCode -ne 0) { Get-ChildItem pvlogs | ForEach-Object { Get-Content $_.FullName }; exit 1 }
+          }
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+      - name: Build VST3 and AU
+        run: cmake --build build --config Release --target Basser_VST3 Basser_AU -- -quiet
+      - name: Ad-hoc sign
+        run: |
+          codesign --force --deep -s - build/Basser_artefacts/Release/VST3/Basser.vst3
+          codesign --force --deep -s - build/Basser_artefacts/Release/AU/Basser.component
+      - name: auval
+        run: |
+          cp -R build/Basser_artefacts/Release/AU/Basser.component ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          sleep 2
+          auval -strict -v aufx Bssr Kdmt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Basser-macOS-VST3-AU
+          path: |
+            build/Basser_artefacts/Release/VST3/Basser.vst3
+            build/Basser_artefacts/Release/AU/Basser.component
