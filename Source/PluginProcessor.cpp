@@ -464,13 +464,17 @@ void BasserProcessor::applyFixResult (const FixResult& res)
 
 bool BasserProcessor::waitForFix (int timeoutMs)
 {
+#if JUCE_MODAL_LOOPS_PERMITTED // test builds only
     const auto end = juce::Time::getMillisecondCounter() + (juce::uint32) timeoutMs;
     while (juce::Time::getMillisecondCounter() < end)
     {
         juce::MessageManager::getInstance()->runDispatchLoopUntil (20);
-        if (listenState.load() == ListenState::Analysed && fixThread != nullptr) { timerCallback(); }
+        if (listenState.load() == ListenState::Analysed && fixThread != nullptr) timerCallback();
         if (listenState.load() == ListenState::Analysed && fixThread == nullptr) return true;
     }
+#else
+    juce::ignoreUnused (timeoutMs);
+#endif
     return false;
 }
 

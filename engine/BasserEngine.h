@@ -18,6 +18,10 @@
 #include <complex>
 #include <vector>
 
+#ifndef M_SQRT1_2
+#define M_SQRT1_2 0.70710678118654752440
+#endif
+
 namespace bsr {
 
 constexpr double kTwoPi = 2.0 * M_PI;
